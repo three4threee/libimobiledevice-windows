@@ -1,9 +1,18 @@
 name: build
 
 on:
+  pull_request:
+    paths:
+      - .github/workflows/build.yml
   schedule:
       - cron: '0 0 * * 0'
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish a GitHub release after the build
+        required: true
+        default: true
+        type: boolean
 
 permissions:
   contents: write 
@@ -11,6 +20,8 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    env:
+      CCACHE_DIR: ${{ github.workspace }}\.ccache
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -22,6 +33,7 @@ jobs:
           install: >
             git
             mingw-w64-x86_64-gcc 
+            mingw-w64-x86_64-ccache
             mingw-w64-x86_64-curl
             libtool
             openssl
@@ -34,9 +46,18 @@ jobs:
             zip
           update: true
 
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ${{ runner.os }}-mingw64-ccache-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-mingw64-ccache-
+
       - name: Configure and Build
         shell: msys2 {0}
         run: |
+          export CC="ccache gcc"
           repos=("libplist" "libimobiledevice-glue" "libusbmuxd" "libtatsu" "libimobiledevice")
           for repo in "${repos[@]}"; do
             echo "Building $repo..."
@@ -47,6 +68,8 @@ jobs:
             make install
             popd > /dev/null
           done
+          ccache --show-stats
+
       - name: Release
         shell: msys2 {0}
         run: |
@@ -75,6 +98,7 @@ jobs:
                                       -exec cp -v {} rel \;
           cd rel && zip -r ../libimobile-suite-latest_w64.zip .
       - name: publish release
+        if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.publish_release) }}
         env:
           github_token: ${{secrets.GITHUB_TOKEN}}
         run: |
