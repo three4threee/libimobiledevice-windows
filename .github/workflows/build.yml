@@ -5,7 +5,7 @@ on:
     paths:
       - .github/workflows/build.yml
   schedule:
-      - cron: '0 0 * * 0'
+    - cron: "0 0 * * 0"
   workflow_dispatch:
     inputs:
       publish_release:
@@ -14,98 +14,232 @@ on:
         default: true
         type: boolean
 
+# Read-only by default; only the release job gets write access.
 permissions:
-  contents: write 
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Cheap Linux job: records the current upstream commits plus a hash of this
+  # workflow file, and compares them with the fingerprint stored on the latest
+  # release. Scheduled runs stop here when nothing has changed.
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.fp.outputs.changed }}
+      pins: ${{ steps.fp.outputs.pins }}
+    steps:
+      - name: Compare upstream with latest release
+        id: fp
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          pins=""
+          : > fingerprint.txt
+          for repo in libplist libimobiledevice-glue libusbmuxd libtatsu libimobiledevice; do
+            sha="$(git ls-remote "https://github.com/libimobiledevice/$repo" HEAD | cut -f1)"
+            [ -n "$sha" ] || { echo "Could not read HEAD of $repo"; exit 1; }
+            echo "$repo $sha" >> fingerprint.txt
+            pins+="$repo=$sha "
+          done
+          # Editing this workflow (e.g. the bundling) also counts as a change.
+          wf="$(gh api "repos/$GH_REPO/contents/.github/workflows/build.yml?ref=$GITHUB_SHA" --jq .sha)"
+          echo "workflow $wf" >> fingerprint.txt
+
+          # No previous release, or one made before fingerprints existed,
+          # counts as changed.
+          if gh release download --pattern fingerprint.txt --output previous.txt 2>/dev/null \
+             && cmp -s fingerprint.txt previous.txt; then
+            changed=false
+          else
+            changed=true
+          fi
+
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+          echo "pins=${pins% }" >> "$GITHUB_OUTPUT"
+          cat fingerprint.txt
+          if [ "$changed" = false ]; then
+            echo "No upstream or workflow changes since the latest release." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload fingerprint
+        uses: actions/upload-artifact@v5
+        with:
+          name: fingerprint
+          path: fingerprint.txt
+
   build:
+    needs: check
+    # Scheduled runs build only when something changed; PRs and manual runs always build.
+    if: ${{ github.event_name != 'schedule' || needs.check.outputs.changed == 'true' }}
     runs-on: windows-latest
+    timeout-minutes: 60
     env:
       CCACHE_DIR: ${{ github.workspace }}\.ccache
+      CCACHE_MAXSIZE: 500M
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
+      # Use the MinGW-native toolchain packages. The old list pulled MSYS
+      # (/usr) openssl/pkgconf/autotools and only worked because curl dragged
+      # in the MinGW openssl as a dependency.
       - name: Set up MSYS2
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
-          install: >
+          update: true
+          install: >-
             git
-            mingw-w64-x86_64-gcc 
-            mingw-w64-x86_64-ccache
-            mingw-w64-x86_64-curl
-            libtool
-            openssl
-            openssl-devel
-            python-devel
-            pkgconf
-            autoconf
-            automake
             make
             zip
-          update: true
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-autotools
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-ccache
+            mingw-w64-x86_64-curl
+            mingw-w64-x86_64-openssl
 
       - name: Restore compiler cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: .ccache
           key: ${{ runner.os }}-mingw64-ccache-${{ github.run_id }}
           restore-keys: |
             ${{ runner.os }}-mingw64-ccache-
 
-      - name: Configure and Build
+      - name: Configure and build
         shell: msys2 {0}
+        env:
+          PINS: ${{ needs.check.outputs.pins }}
         run: |
-          export CC="ccache gcc"
-          repos=("libplist" "libimobiledevice-glue" "libusbmuxd" "libtatsu" "libimobiledevice")
-          for repo in "${repos[@]}"; do
-            echo "Building $repo..."
-            git clone "https://github.com/libimobiledevice/$repo"
-            pushd "$repo" > /dev/null
-            ./autogen.sh
-            make -j$(nproc)
+          set -euo pipefail
+          export CC="ccache gcc" CXX="ccache g++"
+          ROOT="$(pwd)"
+          ccache -z
+          : > "$ROOT/versions.txt"
+
+          # Build exactly the commits the check job saw, so the release's
+          # fingerprint matches what is in the zip.
+          declare -A PIN
+          for p in $PINS; do PIN["${p%%=*}"]="${p#*=}"; done
+
+          for repo in libplist libimobiledevice-glue libusbmuxd libtatsu libimobiledevice; do
+            echo "::group::$repo"
+            # Partial clone: fast, but keeps tags so git-version-gen still
+            # produces a real version (a --depth 1 clone would not).
+            git clone --filter=blob:none "https://github.com/libimobiledevice/$repo" "src/$repo"
+            git -C "src/$repo" checkout --detach "${PIN[$repo]}"
+            pushd "src/$repo" > /dev/null
+            echo "$repo $(git describe --tags --always) ($(git rev-parse --short HEAD))" >> "$ROOT/versions.txt"
+            ./autogen.sh --prefix=/mingw64 --without-cython
+            make -j"$(nproc)"
             make install
             popd > /dev/null
+            echo "::endgroup::"
           done
+
+          cat "$ROOT/versions.txt"
           ccache --show-stats
 
-      - name: Release
+      - name: Bundle binaries and their DLLs
         shell: msys2 {0}
         run: |
+          set -euo pipefail
           mkdir -p rel
-          find /mingw64/bin/ -type f \( -name "*idevice*" -o \
-                                      -name "libimobiledevice*" -o \
-                                      -name "libplist*" -o \
-                                      -name "plistutil.exe" -o \
-                                      -name "afcclient.exe" -o \
-                                      -name "libusbmuxd*" -o \
-                                      -name "inetcat.exe" -o \
-                                      -name "iproxy.exe" -o \
-                                      -name "libtatsu*.dll" -o \
-                                      -name "zlib*.dll" -o \
-                                      -name "libbrotli*.dll" -o \
-                                      -name "libiconv*.dll" -o \
-                                      -name "libunistring*.dll" -o \
-                                      -name "libssh*.dll" -o \
-                                      -name "libintl*.dll" -o \
-                                      -name "libidn*.dll" -o \
-                                      -name "libnghttp*.dll" -o \
-                                      -name "libpsl*.dll" -o \
-                                      -name "libzstd*.dll" -o \
-                                      -name "libcrypto*.dll" -o \
-                                      -name "libssl*.dll" \) \
-                                      -exec cp -v {} rel \;
-          cd rel && zip -r ../libimobile-suite-latest_w64.zip .
-      - name: publish release
-        if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.publish_release) }}
-        env:
-          github_token: ${{secrets.GITHUB_TOKEN}}
-        run: |
-          TAG="v$(date +'%Y%m%d')-$(git rev-parse --short HEAD)"
-          echo "TAG=$TAG" >> $GITHUB_ENV
-          echo "Generated tag: $TAG"
-          gh release create "$TAG" --title "Release"
-          gh release upload "$TAG" libimobile-suite-latest_w64.zip  
-        shell: bash
 
+          # Our own tools and libraries
+          find /mingw64/bin -maxdepth 1 -type f \( \
+                -name 'idevice*.exe' -o \
+                -name 'afcclient.exe' -o \
+                -name 'plistutil.exe' -o \
+                -name 'iproxy.exe' -o \
+                -name 'inetcat.exe' -o \
+                -name 'libplist*.dll' -o \
+                -name 'libimobiledevice*.dll' -o \
+                -name 'libusbmuxd*.dll' -o \
+                -name 'libtatsu*.dll' \) \
+            -exec cp -v {} rel/ \;
+
+          # Every MinGW runtime DLL they actually load (libcurl, libgcc,
+          # libwinpthread, libstdc++, ngtcp2, ...) instead of a hand-kept list.
+          # Two passes so DLLs pulled in by newly copied DLLs are caught too.
+          for pass in 1 2; do
+            ldd rel/*.exe rel/*.dll \
+              | awk '$3 ~ /^\/mingw64\/bin\// { print $3 }' \
+              | sort -u \
+              | xargs -r cp -v -t rel/
+          done
+
+          cp versions.txt rel/
+          ls -la rel
+
+      # Run with PATH stripped to System32 so a missing DLL fails here
+      # instead of on the user's machine.
+      - name: Smoke test bundle
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          PATH=/c/Windows/System32 ./rel/idevice_id.exe --version
+          PATH=/c/Windows/System32 ./rel/plistutil.exe --version
+          PATH=/c/Windows/System32 ./rel/iproxy.exe --version
+
+      - name: Create zip
+        shell: msys2 {0}
+        run: cd rel && zip -r ../libimobile-suite-latest_w64.zip .
+
+      # Uploaded on every run, so PR builds can be downloaded and tested.
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: libimobile-suite_w64
+          path: |
+            libimobile-suite-latest_w64.zip
+            versions.txt
+          if-no-files-found: error
+
+  release:
+    needs: [check, build]
+    # Skipped automatically when build was skipped.
+    if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.publish_release) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v5
+        with:
+          name: libimobile-suite_w64
+
+      - name: Download fingerprint
+        uses: actions/download-artifact@v5
+        with:
+          name: fingerprint
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Run number keeps the tag unique if it runs twice on the same day/commit.
+          TAG="v$(date -u +%Y%m%d)-${GITHUB_SHA::7}-${GITHUB_RUN_NUMBER}"
+          {
+            echo "Windows x64 build of the libimobiledevice suite."
+            echo
+            echo "Upstream sources:"
+            sed 's/^/- /' versions.txt
+          } > notes.md
+
+          # fingerprint.txt is attached so the next check job can compare against it.
+          gh release create "$TAG" libimobile-suite-latest_w64.zip fingerprint.txt \
+            --title "libimobiledevice suite $TAG" \
+            --notes-file notes.md \
+            --target "$GITHUB_SHA"
