@@ -4,6 +4,12 @@ on:
   schedule:
       - cron: '0 0 * * 0'
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish a GitHub release after the build
+        required: true
+        default: true
+        type: boolean
 
 permissions:
   contents: write 
@@ -89,6 +95,7 @@ jobs:
                                       -exec cp -v {} rel \;
           cd rel && zip -r ../libimobile-suite-latest_w64.zip .
       - name: publish release
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release }}
         env:
           github_token: ${{secrets.GITHUB_TOKEN}}
         run: |
