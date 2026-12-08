@@ -131,12 +131,24 @@ jobs:
           declare -A PIN
           for p in $PINS; do PIN["${p%%=*}"]="${p#*=}"; done
 
+          # Fetch independent upstream repositories concurrently. The build
+          # itself remains ordered because later projects link to earlier ones.
+          declare -A CLONE_PID
+          mkdir -p src
+          for repo in libplist libimobiledevice-glue libusbmuxd libtatsu libimobiledevice; do
+            (
+              set -euo pipefail
+              git clone --filter=blob:none "https://github.com/libimobiledevice/$repo" "src/$repo"
+              git -C "src/$repo" checkout --detach "${PIN[$repo]}"
+            ) &
+            CLONE_PID["$repo"]=$!
+          done
+          for repo in libplist libimobiledevice-glue libusbmuxd libtatsu libimobiledevice; do
+            wait "${CLONE_PID[$repo]}" || exit 1
+          done
+
           for repo in libplist libimobiledevice-glue libusbmuxd libtatsu libimobiledevice; do
             echo "::group::$repo"
-            # Partial clone: fast, but keeps tags so git-version-gen still
-            # produces a real version (a --depth 1 clone would not).
-            git clone --filter=blob:none "https://github.com/libimobiledevice/$repo" "src/$repo"
-            git -C "src/$repo" checkout --detach "${PIN[$repo]}"
             pushd "src/$repo" > /dev/null
             echo "$repo $(git describe --tags --always) ($(git rev-parse --short HEAD))" >> "$ROOT/versions.txt"
             ./autogen.sh --prefix=/mingw64 --without-cython
